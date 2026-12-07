@@ -8,7 +8,9 @@
 #   toolchain  Gentleman tools -> latest official release (never main).
 #              Standalone gentle-ai is pinned to stable v5.0.0 and synced
 #              only from a validated build. Engram tracks its release channel.
-#   plugins    Claude Code marketplaces and installed plugins.
+#   plugins    Claude Code marketplaces and installed plugins. Session-only
+#              (@inline) and built-in (@builtin) plugins have no marketplace
+#              and are skipped; built-ins update with Claude Code itself.
 #   packages   Global package managers and standalone binaries.
 #              npm globals, pnpm globals, moshi-hook, mise itself. The
 #              moshi-hook step refreshes hooks for Claude Code, Codex, and
@@ -763,6 +765,12 @@ update_claude_plugins() {
     case "$plugin" in
       *@inline)
         printf '  skipping %s (session-local --plugin-dir, no marketplace)\n' "$plugin"
+        continue
+        ;;
+      *@builtin)
+        # Shipped inside the Claude Code binary; `claude plugin update` cannot
+        # find it in any marketplace, and `claude update` refreshes it.
+        printf '  skipping %s (built-in, ships and updates with Claude Code itself)\n' "$plugin"
         continue
         ;;
     esac

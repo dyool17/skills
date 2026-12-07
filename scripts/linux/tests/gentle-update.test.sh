@@ -173,7 +173,11 @@ case "$name $*" in
     if [ -e "$SANDBOX/fail-mise-env" ]; then echo "mise: config error" >&2; exit 1; fi
     if [ ! -e "$SANDBOX/empty-mise-env" ]; then echo "export GENTLE_TEST_MISE_ENV=1"; fi
     ;;
-  "claude plugin list")         echo "demo@market" ;;
+  "claude plugin list")
+    if [ -e "$SANDBOX/claude-plugin-list" ]; then cat "$SANDBOX/claude-plugin-list"; else echo "demo@market"; fi ;;
+  # Like the real CLI: built-in plugins are not in any marketplace.
+  "claude plugin update "*"@builtin") echo "Plugin \"${3%@builtin}\" not found" >&2; exit 1 ;;
+  "claude plugin update "*)   [ ! -e "$SANDBOX/fail-claude-plugin-update-$3" ] || exit 1 ;;
   "claude update")
     if [ -e "$SANDBOX/break-claude" ]; then touch "$SANDBOX/claude-broken"; fi
     if [ -e "$SANDBOX/break-shell-after-snapshot" ]; then touch "$SANDBOX/shell-broken"; fi
@@ -282,7 +286,8 @@ reset() {
     "$SANDBOX/break-shell-upgrade" "$SANDBOX/shell-broken" "$SANDBOX/wrong-shell-version" "$SANDBOX/native-no-change" \
     "$SANDBOX/fail-ai-build" "$SANDBOX/invalid-ai-build" "$STUBS/gentle-shell" "$GENTLE_UPDATE_BIN_DIR/gentle-ai" \
     "$SANDBOX/moshi-restarted" "$SANDBOX/doctor-warming" \
-    "$SANDBOX/herdr-has-plugin" "$SANDBOX/fail-herdr-update" "$SANDBOX/old-codex"
+    "$SANDBOX/herdr-has-plugin" "$SANDBOX/fail-herdr-update" "$SANDBOX/old-codex" \
+    "$SANDBOX/claude-plugin-list" "$SANDBOX"/fail-claude-plugin-update-*
   : > "$SANDBOX/moshi-pi-homes.log"
   mkdir -p "$HOME/.gentle-ai"
   printf '%s\n' '{"installed_agents": ["pi", "claude-code", "opencode", "codex"]}' > "$HOME/.gentle-ai/state.json"
@@ -1161,6 +1166,53 @@ reset
 OUT="$(GENTLE_UPDATE_TRACE=1 "$APP/gentle-update" plugins 2>&1 </dev/null)"
 check "GENTLE_UPDATE_TRACE=1 writes a trace next to the log" test -s "$(latest_log | sed 's/\.log$/.trace/')"
 check_not "the trace stays out of the terminal output" grep -q '^+ ' <<<"$OUT"
+
+# --- Claude Code plugins -------------------------------------------------------
+
+# Mirrors `claude plugin list`: marketplace plugins, a session-only --plugin-dir
+# plugin, and built-in plugins that ship inside the Claude Code binary.
+write_claude_plugins() {
+  local line
+  : > "$SANDBOX/claude-plugin-list"
+  for line in "$@"; do printf '%s\n' "$line" >> "$SANDBOX/claude-plugin-list"; done
+}
+MARKET_PLUGINS=('Installed plugins:' '  ❯ demo@market' '    Version: 1.0.0' '  ❯ other@official' '    Version: 2.0.0')
+SESSION_PLUGINS=('Session-only plugins (--plugin-dir / --plugin-url):' '  ❯ moshi-hook@inline' '    Path: /x/moshi-plugin')
+BUILTIN_PLUGINS=('Built-in plugins:' '  ❯ cc-plugin-agents-md@builtin' '    Status: ✔ enabled' '  ❯ cc-plugin-you-should-know@builtin' '    Status: ✘ disabled')
+BUILTIN_SKIP='  skipping cc-plugin-agents-md@builtin (built-in, ships and updates with Claude Code itself)'
+
+reset
+run_update plugins
+check_eq "a marketplace plugin run exits 0" "0" "$RC"
+check "a marketplace plugin is updated" logged "claude plugin update demo@market"
+
+reset
+write_claude_plugins "${MARKET_PLUGINS[@]}" "${SESSION_PLUGINS[@]}" "${BUILTIN_PLUGINS[@]}"
+run_update plugins
+check_eq "built-in plugins next to marketplace plugins exit 0" "0" "$RC"
+check "a built-in plugin is reported as skipped" grep -qxF "$BUILTIN_SKIP" <<<"$OUT"
+check_not "a built-in plugin is never updated through a marketplace" grep -qE '^claude plugin update .*@builtin$' "$STUB_LOG"
+check_not "a session-only plugin is never updated through a marketplace" logged "claude plugin update moshi-hook@inline"
+check "marketplace plugins next to built-in ones are updated" logged "claude plugin update demo@market"
+check "plugins of every other marketplace are updated" logged "claude plugin update other@official"
+check_not "built-in plugins are not listed under Errors" grep -q 'Claude Code plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
+
+reset
+write_claude_plugins "${MARKET_PLUGINS[@]}" "${BUILTIN_PLUGINS[@]}"
+touch "$SANDBOX/fail-claude-plugin-update-demo@market"
+run_update plugins
+check_eq "a failing marketplace plugin next to built-in ones exits 1" "1" "$RC"
+check "a failing marketplace plugin is reported" grep -q 'Claude Code plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
+check "a failing marketplace plugin does not stop the others" logged "claude plugin update other@official"
+check "a failing marketplace plugin still skips built-in ones" grep -qxF "$BUILTIN_SKIP" <<<"$OUT"
+check_not "a failing marketplace plugin does not update built-in ones" grep -qE '^claude plugin update .*@builtin$' "$STUB_LOG"
+
+reset
+write_claude_plugins "${SESSION_PLUGINS[@]}" "${BUILTIN_PLUGINS[@]}"
+run_update plugins
+check_eq "only built-in and session-only plugins exit 0" "0" "$RC"
+check "only built-in and session-only plugins find no managed plugin" grep -qxF '  no marketplace-managed plugins found' <<<"$OUT"
+check_not "only built-in and session-only plugins update nothing" grep -q '^claude plugin update ' "$STUB_LOG"
 
 # --- Herdr plugin and Codex marketplace paths ---------------------------------
 
