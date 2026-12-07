@@ -17,8 +17,10 @@ RESET="$HERE/../gentle-reset"
 
 SANDBOX="$(mktemp -d)" || exit 1
 BUSY_PID=""
+PERM_DIRS=()
 cleanup() {
   [ -n "$BUSY_PID" ] && kill "$BUSY_PID" 2>/dev/null
+  if [ "${#PERM_DIRS[@]}" -gt 0 ]; then chmod u+rwx -- "${PERM_DIRS[@]}"; fi
   rm -rf "$SANDBOX"
 }
 trap cleanup EXIT
@@ -207,6 +209,98 @@ check     "all-failed sweep reports the first original rm diagnostic on stderr" 
 check     "all-failed sweep reports the second original rm diagnostic on stderr" grep -Fxq "rm: cannot remove '$ALL_FAILED_ROOT/02-denied-empty': Permission denied" "$ERR"
 check     "all-failed sweep reports zero removals on stdout" grep -Fxq '  removed 0 entries (0 of them empty), kept 0 still in use, failed to remove 2' "$OUT"
 check_not "all-failed sweep does not claim nothing was left behind" grep -Fq 'temp scratch — nothing left behind' "$OUT" "$ERR"
+
+# --- failure diagnostics ------------------------------------------------------
+
+DIAG_ROOT="$SANDBOX/diagnostics"
+EMPTY="$DIAG_ROOT/00-denied-empty"
+LINK="$DIAG_ROOT/01 odd [link]-denied-empty"
+LATER="$DIAG_ROOT/02-later"
+OUTSIDE="$SANDBOX/not-swept"
+mkdir -p "$EMPTY" "$OUTSIDE"
+: > "$OUTSIDE/holds"
+: > "$LATER"
+ln -s "$OUTSIDE" "$LINK"
+PERM_DIRS+=("$EMPTY" "$OUTSIDE")
+chmod 500 "$EMPTY" "$OUTSIDE"
+
+cache_skips() {
+  printf '\033[33m!\033[0m npx package cache — nothing at %s/.npm/_npx\n' "$HOME"
+  printf '\033[33m!\033[0m agent scratchpads — Claude Code is still running (pids: 1); close it first\n'
+}
+check_stderr() {
+  local description="$1"
+  if diff -u "$2" "$ERR"; then pass "$description"; else fail "$description"; fi
+}
+GENTLE_RESET_NO_LOG=1 GENTLE_RESET_TMP_ROOTS="$DIAG_ROOT" bash "$RESET" caches --dry-run > "$OUT" 2> "$ERR"
+STATUS=$?
+check "diagnostic fixture dry run exits 0" test "$STATUS" -eq 0
+check_stderr "diagnostic fixture dry run has only the existing stderr" <(cache_skips)
+check "diagnostic fixture dry run counts all candidates" grep -Eq '^  would remove 3 entries \([0-3] of them empty\), kept 0 still in use$' "$OUT"
+check_not "diagnostic fixture dry run emits no diagnostic on stdout" grep -Fq 'Temp scratch removal diagnostics' "$OUT"
+check "diagnostic fixture dry run keeps all candidates" test -d "$EMPTY" -a -L "$LINK" -a -f "$LATER"
+
+GENTLE_RESET_NO_LOG=1 GENTLE_RESET_TMP_ROOTS="$DIAG_ROOT" bash "$RESET" caches > "$OUT" 2> "$ERR"
+STATUS=$?
+check "unexplained removals exit 1" test "$STATUS" -eq 1
+check "unexplained removals leave the failed directory and symlink" test -d "$EMPTY" -a -L "$LINK"
+check "unexplained removals leave the symlink target alone" test -f "$OUTSIDE/holds"
+check_not "unexplained removals still remove the later entry" test -e "$LATER"
+check "unexplained removals preserve the aggregate" grep -Fxq '  removed 1 entries (1 of them empty), kept 0 still in use, failed to remove 2' "$OUT"
+check_not "unexplained removals emit diagnostics only on stderr" grep -Fq 'Temp scratch removal diagnostics' "$OUT"
+unexplained_stderr() {
+  cache_skips
+  printf "rm: cannot remove '%s': Permission denied\n" "$EMPTY" "$LINK"
+  printf '  Temp scratch removal diagnostics (effective access):\n'
+  printf '    %q: cause undetermined\n' "$EMPTY" "$LINK"
+  printf '\033[33m!\033[0m temp scratch — failed (exit 1)\n'
+}
+check_stderr "unexplained stderr keeps rm errors and does not blame an empty directory or symlink target" <(unexplained_stderr)
+
+# Use real rm for these paths (none match the stub). Two top-level failures
+# share one parent, and two leftover children share the nested read-only state.
+PERM_ROOT="$SANDBOX/permissions"
+WRITE_BLOCKED="$PERM_ROOT/00-read-only-state/state with spaces"
+TRAVERSE_BLOCKED="$PERM_ROOT/01-no-traversal/state"
+UNLISTABLE="$PERM_ROOT/02-unlistable/state"
+SHARED_PARENT="$SANDBOX/shared-parent"
+PERM_LATER_ROOT="$SANDBOX/permissions-later"
+mkdir -p "$WRITE_BLOCKED" "$TRAVERSE_BLOCKED" "$UNLISTABLE" "$SHARED_PARENT" "$PERM_LATER_ROOT"
+: > "$WRITE_BLOCKED/holds"
+: > "$WRITE_BLOCKED/holds-too"
+: > "$TRAVERSE_BLOCKED/holds"
+: > "$UNLISTABLE/holds"
+: > "$SHARED_PARENT/first"
+: > "$SHARED_PARENT/second"
+: > "$PERM_LATER_ROOT/stale"
+PERM_DIRS+=("$WRITE_BLOCKED" "$TRAVERSE_BLOCKED" "$UNLISTABLE" "$SHARED_PARENT")
+chmod 500 "$WRITE_BLOCKED" "$SHARED_PARENT"
+chmod 600 "$TRAVERSE_BLOCKED"
+chmod 200 "$UNLISTABLE"
+if [ "$EUID" -eq 0 ] || [ -w "$WRITE_BLOCKED" ] || [ -x "$TRAVERSE_BLOCKED" ] || [ -r "$UNLISTABLE" ] || [ -w "$SHARED_PARENT" ]; then
+  printf 'skip real removal permissions: current user or filesystem bypasses fixture permissions\n'
+else
+  GENTLE_RESET_NO_LOG=1 GENTLE_RESET_TMP_ROOTS="$PERM_ROOT:$SHARED_PARENT:$PERM_LATER_ROOT" LC_ALL=C \
+    bash "$RESET" caches > "$OUT" 2> "$ERR"
+  STATUS=$?
+  check "real permission failures exit 1" test "$STATUS" -eq 1
+  check "real failures preserve the aggregate" grep -Fxq '  removed 1 entries (1 of them empty), kept 0 still in use, failed to remove 5' "$OUT"
+  check_not "real permission failures still remove the later entry" test -e "$PERM_LATER_ROOT/stale"
+  check "real failure keeps rm's error for holds" grep -Fxq "rm: cannot remove '$WRITE_BLOCKED/holds': Permission denied" "$ERR"
+  check "real failure leaves both children of the read-only parent" test -f "$WRITE_BLOCKED/holds" -a -f "$WRITE_BLOCKED/holds-too"
+  check "real failure leaves both children of the shared parent" test -f "$SHARED_PARENT/first" -a -f "$SHARED_PARENT/second"
+  check_not "diagnostics did not grant write permission" test -w "$WRITE_BLOCKED"
+  check_not "diagnostics did not grant traversal permission" test -x "$TRAVERSE_BLOCKED"
+  check "read-only state is named once as missing write" test "$(grep -Fxc "$(printf '    %q: missing w (write)' "$WRITE_BLOCKED")" "$ERR")" -eq 1
+  check "shared parent is named once across failures" test "$(grep -Fxc "$(printf '    %q: missing w (write)' "$SHARED_PARENT")" "$ERR")" -eq 1
+  check "shared parent includes the first failed entry" grep -Fxq "$(printf '      failed entry: %q' "$SHARED_PARENT/first")" "$ERR"
+  check "shared parent includes the second failed entry" grep -Fxq "$(printf '      failed entry: %q' "$SHARED_PARENT/second")" "$ERR"
+  check "obstructing state is named as missing traversal" grep -Fxq "$(printf '    %q: missing x (traversal)' "$TRAVERSE_BLOCKED")" "$ERR"
+  check "unlistable directory still reports observed missing traversal" grep -Fxq "$(printf '    %q: missing x (traversal)' "$UNLISTABLE")" "$ERR"
+  check "unlistable directory reports the undetermined cause" grep -Fxq "$(printf '    %q: cause undetermined' "$PERM_ROOT/02-unlistable")" "$ERR"
+  chmod u+rx "$TRAVERSE_BLOCKED" "$UNLISTABLE"
+  check "blocked directories leave their children in place" test -f "$TRAVERSE_BLOCKED/holds" -a -f "$UNLISTABLE/holds"
+fi
 
 if [ "$FAILS" -gt 0 ]; then
   printf '\n%s case(s) failed\n' "$FAILS"
