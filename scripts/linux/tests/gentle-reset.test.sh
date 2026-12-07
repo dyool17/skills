@@ -82,7 +82,10 @@ seed() {
 # --- cases -------------------------------------------------------------------
 
 seed
-bash "$RESET" caches --dry-run >/dev/null 2>&1
+bash "$RESET" caches --dry-run > "$SANDBOX/out.log" 2>&1
+STATUS=$?
+check     "dry run exits 0"                          test "$STATUS" -eq 0
+check     "dry run reports the entries it would remove" grep -Fxq '  would remove 2 entries (1 of them empty), kept 2 still in use' "$SANDBOX/out.log"
 check     "dry run keeps a stale directory"          test -d "$ROOT/stale-verify.abc"
 check     "dry run keeps a stale file"               test -f "$ROOT/stale.log"
 
@@ -139,6 +142,71 @@ seed
 rm -rf "$LOGS"
 GENTLE_RESET_NO_LOG=1 bash "$RESET" state >/dev/null 2>&1
 check_not "GENTLE_RESET_NO_LOG=1 writes no log"      test -e "$LOGS"
+
+# --- temp scratch removal failures -------------------------------------------
+
+# Only intercept the sweep's guarded rm call. Simulate an entry with one child
+# already deleted and a descendant that rm cannot remove; no chmod or chown.
+cat > "$STUBS/rm" <<'EOF'
+#!/usr/bin/env bash
+if [ "$#" -eq 4 ] && [ "$1" = -rf ] && [ "$2" = --one-file-system ] && [ "$3" = -- ]; then
+  case "${4##*/}" in
+    00-denied)
+      /usr/bin/rm -f -- "$4/removable" || exit 1
+      printf "rm: cannot remove '%s': Permission denied\n" "$4/holds" >&2
+      exit 1
+      ;;
+    *-denied-empty)
+      printf "rm: cannot remove '%s': Permission denied\n" "$4" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/rm "$@"
+EOF
+chmod +x "$STUBS/rm"
+
+OUT="$SANDBOX/scratch.stdout"
+ERR="$SANDBOX/scratch.stderr"
+ROOT_AFTER="$SANDBOX/next-root"
+seed
+mkdir -p "$ROOT/00-denied" "$ROOT_AFTER"
+printf 'keep\n' > "$ROOT/00-denied/holds"
+: > "$ROOT/00-denied/removable"
+printf 'stale\n' > "$ROOT_AFTER/stale"
+GENTLE_RESET_TMP_ROOTS="$ROOT:$ROOT_AFTER" bash "$RESET" caches > "$OUT" 2> "$ERR"
+STATUS=$?
+check     "mixed sweep exits 1"                    test "$STATUS" -eq 1
+check     "mixed sweep reports the original rm diagnostic on stderr" grep -Fxq "rm: cannot remove '$ROOT/00-denied/holds': Permission denied" "$ERR"
+check     "mixed sweep reports the failed step on stderr" grep -Fxq $'\033[33m!\033[0m temp scratch — failed (exit 1)' "$ERR"
+check     "mixed sweep preserves the inaccessible descendant" test -f "$ROOT/00-denied/holds"
+check_not "failed entry was partially removed"     test -e "$ROOT/00-denied/removable"
+check_not "failed removal still deletes the later directory in the same root" test -e "$ROOT/stale-verify.abc"
+check_not "failed removal still deletes the later empty file in the same root" test -e "$ROOT/stale.log"
+check_not "failed removal still deletes an entry in the next root" test -e "$ROOT_AFTER/stale"
+check     "mixed sweep keeps a directory holding a fifo" test -p "$ROOT/with-fifo/agent.sock"
+check     "mixed sweep keeps a directory a live process is in" test -d "$ROOT/busy"
+check     "mixed sweep keeps hidden entries"        test -d "$ROOT/.hidden"
+check     "mixed sweep counts only completed removals as successful on stdout" grep -Fxq '  removed 3 entries (1 of them empty), kept 2 still in use, failed to remove 1' "$OUT"
+
+ALL_FAILED_ROOT="$SANDBOX/all-failed"
+mkdir -p "$ALL_FAILED_ROOT"
+GENTLE_RESET_TMP_ROOTS="$ALL_FAILED_ROOT" bash "$RESET" caches > "$OUT" 2> "$ERR"
+STATUS=$?
+check     "nothing to remove still exits 0"        test "$STATUS" -eq 0
+check     "nothing to remove still reports a skip on stderr" grep -Fxq $'\033[33m!\033[0m temp scratch — nothing left behind' "$ERR"
+
+: > "$ALL_FAILED_ROOT/01-denied-empty"
+: > "$ALL_FAILED_ROOT/02-denied-empty"
+GENTLE_RESET_TMP_ROOTS="$ALL_FAILED_ROOT" bash "$RESET" caches > "$OUT" 2> "$ERR"
+STATUS=$?
+check     "all-failed sweep exits 1"               test "$STATUS" -eq 1
+check     "all-failed sweep preserves the first failed entry" test -f "$ALL_FAILED_ROOT/01-denied-empty"
+check     "all-failed sweep preserves the second failed entry" test -f "$ALL_FAILED_ROOT/02-denied-empty"
+check     "all-failed sweep reports the first original rm diagnostic on stderr" grep -Fxq "rm: cannot remove '$ALL_FAILED_ROOT/01-denied-empty': Permission denied" "$ERR"
+check     "all-failed sweep reports the second original rm diagnostic on stderr" grep -Fxq "rm: cannot remove '$ALL_FAILED_ROOT/02-denied-empty': Permission denied" "$ERR"
+check     "all-failed sweep reports zero removals on stdout" grep -Fxq '  removed 0 entries (0 of them empty), kept 0 still in use, failed to remove 2' "$OUT"
+check_not "all-failed sweep does not claim nothing was left behind" grep -Fq 'temp scratch — nothing left behind' "$OUT" "$ERR"
 
 if [ "$FAILS" -gt 0 ]; then
   printf '\n%s case(s) failed\n' "$FAILS"
