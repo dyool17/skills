@@ -202,6 +202,19 @@ case "$name $*" in
   "herdr plugin list")
     [ -e "$SANDBOX/herdr-has-plugin" ] && echo "- herdr-gentle-shell (Herdr Gentle Shell) enabled" ;;
   "herdr plugin update --yes")  [ -e "$SANDBOX/fail-herdr-update" ] && exit 1 ;;
+  # Like the real CLI: status exits 0 either way and only its JSON tells.
+  "herdr status server --json")
+    if [ -e "$SANDBOX/herdr-server-stopped" ]; then
+      echo '{"status":"not_running","running":false,"version":null}'
+    else
+      echo '{"status":"running","running":true,"version":"0.9.5"}'
+    fi ;;
+  "herdr plugin action invoke configure --plugin herdr-gentle-shell")
+    if [ -e "$SANDBOX/herdr-server-stopped" ]; then
+      echo '{"id":"cli:plugin","error":{"code":"server_not_running","message":"no herdr server is running"}}'
+      exit 1
+    fi
+    [ ! -e "$SANDBOX/fail-herdr-configure" ] || exit 1 ;;
   "codex plugin marketplace upgrade --help") [ -e "$SANDBOX/old-codex" ] && exit 2 ;;
   "herdr integration status")
     printf '%s\n' "claude: outdated (v9 < v11) (/x)" "codex: installed (v10) (/y)" "pi: not installed (/z)" ;;
@@ -287,6 +300,7 @@ reset() {
     "$SANDBOX/fail-ai-build" "$SANDBOX/invalid-ai-build" "$STUBS/gentle-shell" "$GENTLE_UPDATE_BIN_DIR/gentle-ai" \
     "$SANDBOX/moshi-restarted" "$SANDBOX/doctor-warming" \
     "$SANDBOX/herdr-has-plugin" "$SANDBOX/fail-herdr-update" "$SANDBOX/old-codex" \
+    "$SANDBOX/herdr-server-stopped" "$SANDBOX/fail-herdr-configure" \
     "$SANDBOX/claude-plugin-list" "$SANDBOX"/fail-claude-plugin-update-*
   : > "$SANDBOX/moshi-pi-homes.log"
   mkdir -p "$HOME/.gentle-ai"
@@ -1230,6 +1244,33 @@ run_update agents
 check_eq "a failing plugin update exits 1" "1" "$RC"
 check "a failing plugin update is reported" grep -q 'Herdr plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
 check "a failing plugin update still configures the sidebar" logged "herdr plugin action invoke configure --plugin herdr-gentle-shell"
+
+HERDR_CONFIGURE='herdr plugin action invoke configure --plugin herdr-gentle-shell'
+reset
+touch "$SANDBOX/herdr-has-plugin" "$SANDBOX/herdr-server-stopped"
+run_update agents
+check_eq "no running Herdr server exits 0" "0" "$RC"
+check "no running Herdr server still updates every plugin" logged "herdr plugin update --yes"
+check_not "no running Herdr server skips the sidebar configuration" logged "$HERDR_CONFIGURE"
+check "no running Herdr server reports the sidebar configuration as pending with its command" \
+  grep -qF "Herdr sidebar configuration — pending: no Herdr server is running; once Herdr is started, run: $HERDR_CONFIGURE" <<<"$OUT"
+check_not "no running Herdr server is not reported as an error" grep -q 'Herdr plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
+
+reset
+touch "$SANDBOX/herdr-has-plugin" "$SANDBOX/fail-herdr-configure"
+run_update agents
+check_eq "a failing sidebar configuration with a running server exits 1" "1" "$RC"
+check "a failing sidebar configuration with a running server is attempted" logged "$HERDR_CONFIGURE"
+check "a failing sidebar configuration with a running server is reported" grep -q 'Herdr plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
+
+reset
+touch "$SANDBOX/herdr-has-plugin" "$SANDBOX/herdr-server-stopped" "$SANDBOX/fail-herdr-update"
+run_update agents
+check_eq "a failing plugin update without a Herdr server exits 1" "1" "$RC"
+check "a failing plugin update without a Herdr server is reported" grep -q 'Herdr plugins' <<<"$(sed -n '/Errors/,$p' <<<"$OUT")"
+check_not "a failing plugin update without a Herdr server skips the sidebar configuration" logged "$HERDR_CONFIGURE"
+check "a failing plugin update without a Herdr server still reports the pending configuration" \
+  grep -qF "once Herdr is started, run: $HERDR_CONFIGURE" <<<"$OUT"
 
 reset
 touch "$SANDBOX/old-codex"

@@ -693,9 +693,18 @@ update_herdr() {
 # feeds it. Both are installed when missing and updated otherwise; the sidebar
 # configuration is re-applied afterwards because `configure` is idempotent
 # ("append or repair") and a plugin update can replace what it manages.
+# `configure` needs a running Herdr server (gentle-reset stops it); without one
+# it is skipped and reported as pending with the command to run later.
 HERDR_GS_PLUGIN="herdr-gentle-shell"
 HERDR_GS_PLUGIN_SOURCE="jonasotoaguilar/herdr-gentle-shell/herdr-plugin"
 HERDR_GS_EXTENSION="npm:herdr-gentle-shell"
+
+# `herdr status server` exits 0 either way; only its JSON says whether a server
+# answers. Anything but an explicit "not running" counts as running, so a
+# broken status call never hides a failing configure.
+herdr_server_stopped() {
+  herdr status server --json 2>/dev/null | grep -Eq '"running"[[:space:]]*:[[:space:]]*false'
+}
 
 sync_herdr_plugin() {
   local status=0
@@ -705,7 +714,11 @@ sync_herdr_plugin() {
   # No name: every GitHub-installed Herdr plugin is refreshed, not only ours.
   # A failing plugin is reported but must not stop the sidebar configuration.
   herdr plugin update --yes || status=1
-  herdr plugin action invoke configure --plugin "$HERDR_GS_PLUGIN" || status=1
+  if herdr_server_stopped; then
+    skip "Herdr sidebar configuration — pending: no Herdr server is running; once Herdr is started, run: herdr plugin action invoke configure --plugin $HERDR_GS_PLUGIN"
+  else
+    herdr plugin action invoke configure --plugin "$HERDR_GS_PLUGIN" || status=1
+  fi
   return "$status"
 }
 
